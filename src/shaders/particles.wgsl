@@ -45,6 +45,8 @@ struct VertexOutput {
     @location(1) color: vec3<f32>,
     @location(2) alpha: f32,
     @location(3) view_depth: f32,
+    @location(4) radius_px: f32,
+    @location(5) blur_mix: f32,
 };
 
 
@@ -70,7 +72,7 @@ fn vs_main(
 
     let hx = radical_inverse(particle_index, 2u);
     let hy = radical_inverse(particle_index, 3u);
-    let hz = radical_inverse(particle_index, 5u);
+    let hz = radical_inverse(particle_index, 7u);
 
 
     // ------------------------------------------------
@@ -111,7 +113,7 @@ fn vs_main(
 
         // Main streams have a few foreground grains,
         // a dominant middle layer and some distant grains.
-        if (depth_roll < 0.04) {
+        if (depth_roll < 0.006) {
             depth_layer = 0u;
             base_z = 2.0 + hz * 3.0;
         } else if (depth_roll < 0.82) {
@@ -225,7 +227,10 @@ fn vs_main(
         turbulence_strength =
             0.08 + hash(stream_id + 601.0) * 0.12;
     }
-
+    
+    flow_strength *= 0.5;
+    turbulence_strength *= 0.6;
+    
     let stream_time = t * stream_speed;
 
 
@@ -352,23 +357,26 @@ fn vs_main(
         * (9.0 / depth);
 
     
-    let corner = corners[vertex_index];
+    let pixel_scale = u.height / 1080.0;
+    let focus_distance = 15.0;
 
-    let pixel_offset = corner
-        * particle_size
-        * vec2<f32>(
-            2.0 / u.width,
-            2.0 / u.height
-        );
+    let grain_radius = max(particle_size, 0.5) * pixel_scale;
+    let blur_radius = min(abs(depth - focus_distance) / depth * 5.0, 10.0) * pixel_scale;
+    let radius = max(grain_radius + blur_radius, 1.25);
+    let coverage = pow(grain_radius / radius, 2.0);
+
+    let corner = corners[vertex_index];
+    let pixel_offset = corner * radius * vec2<f32>(2.0 / u.width, 2.0 / u.height);
 
     clip_position.x += pixel_offset.x * clip_position.w;
     clip_position.y += pixel_offset.y * clip_position.w;
 
     var out: VertexOutput;
-
     out.position = clip_position;
     out.local = corner;
     out.view_depth = depth;
+    out.radius_px = radius;
+    out.blur_mix = blur_radius / radius;
 
     // ------------------------------------------------
     // 4. GOLDEN PARTICLE APPEARANCE
@@ -464,7 +472,7 @@ fn vs_main(
         * (0.8 + sparkle * sparkle_strength)
         * foreground_glow
         * population_brightness
-        * sparkle_boost;
+        * sparkle_boost * coverage;
 
     out.alpha = mix(
         0.9,
@@ -485,22 +493,10 @@ struct ParticleFragmentOutput {
 fn fs_main(in: VertexOutput) -> ParticleFragmentOutput {
 
     let distance = length(in.local);
-
-    let edge = 1.0 - smoothstep(
-        0.72,
-        1.0,
-        distance
-    );
-
-    let core = exp(-distance * distance * 12.0);
-    let halo = exp(-distance * distance * 3.5);
-
-    let brightness =
-        0.75
-        + core * 1.0
-        + halo * 0.10;
-
-    let color = in.color * brightness;
+    let feather = clamp(max(1.5 / in.radius_px, in.blur_mix * 0.7), 0.0, 1.0);
+    let edge = 1.0 - smoothstep(1.0 - feather, 1.0, distance);
+    let core = exp(-distance * distance * 12.0) * (1.0 - in.blur_mix);
+    let color = in.color * (0.75 + core);
     let alpha = edge * in.alpha;
 
     var out: ParticleFragmentOutput;

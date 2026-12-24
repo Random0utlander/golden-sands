@@ -156,14 +156,21 @@ fn fs_composite(
         hdr_size - vec2<u32>(1u)
     );
 
-    let bloom_pixel = min(
-        pixel / 2u,
-        bloom_size - vec2<u32>(1u)
-    );
+    let p = in.position.xy * 0.5 - vec2<f32>(0.5);
+    let f = fract(p);
+    let i = vec2<i32>(floor(p));
+    let lo = vec2<i32>(0);
+    let hi = vec2<i32>(bloom_size) - vec2<i32>(1);
+
+    let s00 = textureLoad(bloom_texture, clamp(i, lo, hi), 0).rgb;
+    let s10 = textureLoad(bloom_texture, clamp(i + vec2<i32>(1, 0), lo, hi), 0).rgb;
+    let s01 = textureLoad(bloom_texture, clamp(i + vec2<i32>(0, 1), lo, hi), 0).rgb;
+    let s11 = textureLoad(bloom_texture, clamp(i + vec2<i32>(1, 1), lo, hi), 0).rgb;
+
+    let bloom = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 
     let hdr = textureLoad(source_texture, hdr_pixel, 0).rgb;
-    let bloom = textureLoad(bloom_texture, bloom_pixel, 0).rgb;
-
+    
     // Bloom intensity. We'll tune this after testing.
     let combined = hdr + bloom * 0.85;
 
