@@ -49,6 +49,43 @@ struct VertexOutput {
     @location(5) blur_mix: f32,
 };
 
+const STREAM_COUNT: u32 = 3u;
+
+struct Stream {
+    p0: vec3<f32>,  // start
+    p1: vec3<f32>,  // pulls the first half
+    p2: vec3<f32>,  // pulls the second half
+    p3: vec3<f32>,  // end
+    width: f32,     // thickness
+    speed: f32,     // trips along the curve per second
+    twist: f32,     // turns around its own axis
+    wave: f32,      // ripple size
+    swirl: f32,     // corkscrew radius (0 = off)
+};
+
+// EDIT SHAPES HERE. x: left/right, y: down/up, z: far/near.
+fn get_stream(i: u32) -> Stream {
+    var streams = array<Stream, 3>(
+        Stream(vec3(-20.0, -4.0, -6.0), vec3(-7.0, 6.0, -3.0),
+               vec3(5.0, -6.0, -7.0), vec3(20.0, 3.0, -5.0),
+               0.25, 0.030, 3.0, 0.2, 1.8),
+        Stream(vec3(-20.0, 5.0, -10.0), vec3(-6.0, 1.0, -8.0),
+               vec3(6.0, 8.0, -9.0), vec3(20.0, 6.0, -11.0),
+               0.20, 0.022, 2.0, 0.1, 1.0),
+        Stream(vec3(-20.0, -7.0, -5.0), vec3(-8.0, -3.0, -6.0),
+               vec3(8.0, -8.0, -4.0), vec3(20.0, -4.0, -6.0),
+               0.20, 0.038, 4.0, 0.1, 0.8),
+    );
+    return streams[i];
+}
+
+// Integer hash, returns 0..1.
+fn rnd(n: u32) -> f32 {
+    let s = n * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return f32((w >> 22u) ^ w) / 4294967295.0;
+}
+
 
 @vertex
 fn vs_main(
@@ -65,247 +102,92 @@ fn vs_main(
         vec2<f32>( 1.0,  1.0),
         vec2<f32>(-1.0,  1.0)
     );
-
     let id = f32(instance_index);
+let i = instance_index + 1u;
+let seed = instance_index * 8u;
+let h1 = radical_inverse(i, 2u);
+let h2 = radical_inverse(i, 3u);
+let h3 = radical_inverse(i, 7u);
 
-    let particle_index = instance_index + 1u;
+// SHAPE SETTINGS
+let ARMS = 3u;
+let HOLE = 2.0;     // radius of the dark centre
+let SIZE = 17.0;    // outer radius
+let TWIST = 2.6;    // how tightly the arms wind
+let SPREAD = 1.3;   // arm width, in radians
+let TILT = 0.43;    // higher = seen more from above
 
-    let hx = radical_inverse(particle_index, 2u);
-    let hy = radical_inverse(particle_index, 3u);
-    let hz = radical_inverse(particle_index, 7u);
+var population = 1u;
+var depth_layer = 1u;
+var end_fade = 1.0;
+var grain_scale = 0.6;
+var light = 0.5;
+var world_position: vec3<f32>;
 
+if (rnd(seed + 6u) < 0.125) {
+    // Loose dust around the scene.
+    population = 0u;
+    depth_layer = 2u;
+    grain_scale = 1.0;
+    light = 1.0;
+    world_position = vec3<f32>(
+        (h1 - 0.5) * 40.0, (h2 - 0.5) * 20.0, -18.0 + h3 * 24.0
+    );
+} else {
+    // Grains flow inwards, looping.
+        // ONE VALUE PER ARM
+    var arm_angle = array<f32, 3>(0.0, 1.6, 3.9);    // direction
+    var arm_start = array<f32, 3>(HOLE, 3.5, 5.0);   // inner end
+    var arm_end   = array<f32, 3>(17.0, 12.0, 20.0); // outer end
+    var arm_twist = array<f32, 3>(2.6, 3.5, 1.8);    // winding
+    var arm_light = array<f32, 3>(0.7, 0.5, 0.45);   // brightness
+    let TURBULENCE = 0.7;                            // 0 = smooth
 
-    // ------------------------------------------------
-    // 1. MULTIPLE INDEPENDENT PARTICLE STREAMS
-    // ------------------------------------------------
+    let arm = min(u32(rnd(seed) * f32(ARMS)), ARMS - 1u);
+    let t = fract(h1 - u.time * 0.025);
+    let r = mix(arm_start[arm], arm_end[arm], pow(t, 1.4));
 
-    // 20% ambient dust.
-    // 80% distributed across four main streams.
-
-    let population = particle_index % 5u;
-
-   
-    let base_x = (hx - 0.5) * 28.0;
-    let base_y = (hy - 0.5) * 15.0;
-
-    // Three depth layers:
-    // 0 = foreground
-    // 1 = middle ground
-    // 2 = distant background
-
-    var depth_layer = 1u;
-    var base_z = 0.0;
-
-    let depth_roll = hash(id + 701.0);
-
-    if (population == 0u) {
-
-        // Ambient dust is mostly distant.
-        if (depth_roll < 0.72) {
-            depth_layer = 2u;
-            base_z = -19.0 + hz * 6.0;
-        } else {
-            depth_layer = 1u;
-            base_z = -8.0 + hz * 6.0;
-        }
-
-    } else {
-
-        // Main streams have a few foreground grains,
-        // a dominant middle layer and some distant grains.
-        if (depth_roll < 0.006) {
-            depth_layer = 0u;
-            base_z = 2.0 + hz * 3.0;
-        } else if (depth_roll < 0.82) {
-            depth_layer = 1u;
-            base_z = -8.0 + hz * 6.0;
-        } else {
-            depth_layer = 2u;
-            base_z = -19.0 + hz * 6.0;
-        }
+    let lane = min(u32(rnd(seed + 1u) * 24.0), 23u);
+    let lane_offset = (rnd(lane + arm * 31u + 9000u) - 0.5) * SPREAD;
+    let gauss = sqrt(-2.0 * log(max(rnd(seed + 2u), 0.0001)))
+        * cos(rnd(seed + 3u) * 6.283);
+    var jitter = gauss * 0.05;
+    if (rnd(seed + 4u) > 0.85) {
+        jitter = gauss * 0.6;
     }
 
-    // Mutable particle position.
-    var base: vec3<f32>;
+    let angle = arm_angle[arm]
+        + arm_twist[arm] * log(r / HOLE)
+        + u.time * 0.12
+        + lane_offset + jitter;
 
-    if (population == 0u) {
+    var height = (rnd(seed + 5u) - 0.5) * (0.2 + r * 0.06)
+        - 2.0 * exp(-(r - HOLE) * 0.6);
+    var x = cos(angle) * r;
+    var z = sin(angle) * r;
 
-        // Ambient dust: wide 3D distribution.
-        base = vec3<f32>(
-            base_x,
-            base_y,
-            base_z
-        );
+    // Turbulence: calm near the hole, rougher further out.
+    let tt = u.time * 0.25;
+    let strength = TURBULENCE * smoothstep(HOLE, HOLE + 5.0, r);
+    let wx = sin(z * 0.55 + tt) + 0.5 * sin(z * 1.3 - x * 0.7 - tt * 1.7);
+    let wz = cos(x * 0.5 - tt) + 0.5 * sin(x * 1.2 + z * 0.8 + tt * 1.4);
+    x += wx * strength;
+    z += wz * strength;
+    height += sin(x * 0.9 + z * 0.7 + tt * 2.0) * strength * 0.4;
 
-    } else {
-
-        // Four independent streams.
-        let stream_id = f32(population - 1u);
-
-        // Separate each stream spatially.
-        let stream_offset = stream_id - 1.5;
-
-        // Each stream has its own curved trajectory.
-        let curve_a = sin(
-            base_x * 0.22
-            + base_z * 0.16
-            + stream_id * 1.7
-        );
-
-        let curve_b = cos(
-            base_z * 0.31
-            + stream_id * 2.4
-        );
-
-        let curve_c = sin(
-            base_x * 0.13
-            - base_z * 0.25
-            + stream_id * 1.1
-        );
-
-        // Build the stream center.
-        let center_y =
-            curve_a * 1.8
-            + curve_b * 0.8
-            + stream_offset * 2.2;
-
-        let center_x =
-            curve_c * 1.2
-            + stream_offset * 0.95;
-
-        let center_z =
-            base_z
-            + sin(base_x * 0.18 + stream_id) * 1.2;
-
-        // Concentrate particles around their stream.
-        // Each stream has a slightly different width.
-        let stream_width =
-            0.75 + hash(id + 301.0) * 1.1;
-
-        base = vec3<f32>(
-            base_x + center_x
-                + (hx - 0.5) * stream_width,
-
-            center_y
-                + (hy - 0.5) * stream_width * 2.0,
-
-            center_z
-                + (hz - 0.5) * 1.4
-        );
-    }
-
-   
-    // ------------------------------------------------
-    // 2. COHERENT THREE-DIMENSIONAL FLOW FIELD
-    // ------------------------------------------------
-
-    
-    // ------------------------------------------------
-    // STREAM-SPECIFIC ANIMATION PARAMETERS
-    // ------------------------------------------------
-
-    let t = u.time;
-
-    // Ambient dust uses slower movement.
-    var stream_speed = 0.65;
-    var flow_strength = 0.65;
-    var swirl_strength = 0.65;
-    var turbulence_strength = 0.12;
-
-    // Each main stream receives its own dynamics.
-    if (population != 0u) {
-        let stream_id = f32(population - 1u);
-
-        stream_speed = 0.75 + stream_id * 0.16;
-
-        flow_strength =
-            0.85 + hash(stream_id + 401.0) * 0.45;
-
-        swirl_strength =
-            0.45 + hash(stream_id + 501.0) * 0.65;
-
-        turbulence_strength =
-            0.08 + hash(stream_id + 601.0) * 0.12;
-    }
-    
-    flow_strength *= 0.5;
-    turbulence_strength *= 0.6;
-    
-    let stream_time = t * stream_speed;
-
-
-    // Large-scale domain warping.
-    // These waves bend the entire particle volume.
-    
-    let warp_x = sin(
-        base.z * 0.32
-        + base.y * 0.28
-        + stream_time * 0.22
+    world_position = vec3<f32>(
+        x,
+        height * cos(TILT) - z * sin(TILT),
+        -7.0 + z * cos(TILT) + height * sin(TILT)
     );
 
-    let warp_y = cos(
-        base.x * 0.25
-        - base.z * 0.24
-        - stream_time * 0.18
-    );
+    // Twinkling grains.
+    let twinkle = pow(max(sin(u.time * 1.5 + rnd(seed + 7u) * 6.283), 0.0), 20.0);
+    light = arm_light[arm] * (1.0 + 3.0 * twinkle);
 
-    let warp_z = sin(
-        base.x * 0.18
-        + base.y * 0.36
-        + stream_time * 0.15
-    );
-
-
-    // Create a warped coordinate system.
-    let q = base + vec3<f32>(
-        warp_x * 1.8,
-        warp_y * 1.5,
-        warp_z * 1.2
-    );
-
-    // Main flowing ribbon pattern.
-    let phase = q.x * 0.30
-    + q.z * 0.42
-    + sin(q.y * 0.38 + stream_time * 0.18) * 0.8;
-
-    // Multiple overlapping ridges.
-    let ridge_a = sin(phase * 1.4);
-    let ridge_b = sin(phase * 2.3 + q.y * 0.35);
-    let ridge_c = cos(phase * 0.65 - q.z * 0.25);
-
-    // Flowing displacement.
+    end_fade = smoothstep(0.0, 0.15, t) * (1.0 - smoothstep(0.75, 1.0, t));
+}
     
-    let flow = vec3<f32>(
-        ridge_b * 0.65 + warp_y * 0.35,
-        ridge_a * 1.8 + ridge_c * 0.7,
-        ridge_c * 1.1 + warp_x * 0.4
-    ) * flow_strength;
-
-    // Secondary rotational motion.
-    let swirl_phase = q.x * 0.20
-    - q.z * 0.28
-    + stream_time * 0.12;
-
-    let swirl = vec3<f32>(
-        cos(swirl_phase + q.y * 0.18),
-        sin(swirl_phase) * 0.45,
-        sin(swirl_phase + q.x * 0.12)
-    );
-
-    // Fine detail, kept subtle.
-    
-    let turbulence = vec3<f32>(
-        sin(q.y * 1.7 + stream_time * 0.55),
-        cos(q.x * 1.5 - stream_time * 0.48),
-        sin(q.z * 1.4 + stream_time * 0.42)
-    ) * turbulence_strength;
-
-    let world_position =
-    base
-    + flow
-    + swirl * swirl_strength
-    + turbulence;
-
     // ------------------------------------------------
     // 3. PERSPECTIVE PROJECTION
     // ------------------------------------------------
@@ -358,9 +240,9 @@ fn vs_main(
 
     
     let pixel_scale = u.height / 1080.0;
-    let focus_distance = 15.0;
+    let focus_distance = 16.0;
 
-    let grain_radius = max(particle_size, 0.5) * pixel_scale;
+    let grain_radius = max(particle_size * grain_scale, 0.5) * pixel_scale;
     let blur_radius = min(abs(depth - focus_distance) / depth * 5.0, 10.0) * pixel_scale;
     let radius = max(grain_radius + blur_radius, 1.25);
     let coverage = pow(grain_radius / radius, 2.0);
@@ -472,13 +354,13 @@ fn vs_main(
         * (0.8 + sparkle * sparkle_strength)
         * foreground_glow
         * population_brightness
-        * sparkle_boost * coverage;
+        * sparkle_boost * coverage * light;
 
     out.alpha = mix(
         0.9,
         0.35,
         depth_factor
-    ) * population_alpha;
+    ) * population_alpha * end_fade;
 
     return out;
 }

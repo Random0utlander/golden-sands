@@ -12,7 +12,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
-const PARTICLE_COUNT: u32 = 100_000;
+const PARTICLE_COUNT: u32 = 600_000;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
