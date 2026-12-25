@@ -121,8 +121,22 @@ fn vs_main(
     let end_fade = smoothstep(0.0, 1.0, g.vel.w) * clamp(g.pos.w, 0.0, 1.0);
 
     // Fast grains glow more, and a few glint.
-    let twinkle = pow(max(sin(u.time * 1.5 + hash(id + 5.0) * 6.283), 0.0), 20.0);
-    var light = (0.35 + min(length(g.vel.xyz) * 0.07, 0.6)) * (1.0 + 3.0 * twinkle);
+   // Each grain is a flat flake, slowly tumbling.
+    let spin = u.time * (0.5 + 1.5 * hash(id + 5.0));
+    let a = hash(id + 6.0) * 6.283 + spin;
+    let b = hash(id + 7.0) * 6.283 + spin * 0.7;
+    let flake = vec3<f32>(sin(b) * cos(a), sin(b) * sin(a), cos(b));
+
+    // It flashes when it mirrors the light into the camera.
+    let to_camera = normalize(vec3<f32>(0.0, 2.5, 10.0) - world_position);
+    let light_dir = normalize(vec3<f32>(-0.4, 0.7, 0.6));
+    let halfway = normalize(light_dir + to_camera);
+    let facing = abs(dot(flake, halfway));
+    let glint = pow(facing, 80.0);
+
+    // Soft shading between flashes gives the sand some grain.
+    var light = (0.35 + min(length(g.vel.xyz) * 0.07, 0.6))
+        * (0.6 + 0.8 * facing * facing);
     
     // ------------------------------------------------
     // 3. PERSPECTIVE PROJECTION
@@ -312,6 +326,9 @@ fn vs_main(
         * population_brightness
         * sparkle_boost * coverage * light;
 
+    let GLINT = 5.0;   // flash strength
+    out.color += vec3<f32>(1.0, 0.82, 0.48) * glint * GLINT * coverage;
+    
     out.alpha = mix(
         0.9,
         0.35,
