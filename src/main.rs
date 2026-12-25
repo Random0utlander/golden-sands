@@ -12,6 +12,8 @@ use winit::{
     window::{Window, WindowId},
 };
 
+mod wide_bloom;
+
 const PARTICLE_COUNT: u32 = 600_000;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -69,6 +71,8 @@ struct State {
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_h_pipeline: wgpu::RenderPipeline,
     bloom_blur_v_pipeline: wgpu::RenderPipeline,
+
+    wide_bloom: wide_bloom::WideBloom,
 
     // Final composite pipeline.
     composite_pipeline: wgpu::RenderPipeline,
@@ -521,8 +525,14 @@ impl State {
             label: Some("Compute Bind Group"),
             layout: &compute_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: particle_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -531,11 +541,12 @@ impl State {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/simulate.wgsl").into()),
         });
 
-        let compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Compute Pipeline Layout"),
-            bind_group_layouts: &[Some(&compute_layout)],
-            immediate_size: 0,
-        });
+        let compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Compute Pipeline Layout"),
+                bind_group_layouts: &[Some(&compute_layout)],
+                immediate_size: 0,
+            });
 
         let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Simulation Pipeline"),
@@ -548,29 +559,33 @@ impl State {
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Particle Bind Group Layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-            storage_entry(wgpu::ShaderStages::VERTEX, true),
+                storage_entry(wgpu::ShaderStages::VERTEX, true),
             ],
         });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Particle Bind Group"),
             layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-                wgpu::BindGroupEntry { binding: 1, resource: particle_buffer.as_entire_binding() 
-            },
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -815,6 +830,8 @@ impl State {
             "Golden Sands Bloom Composite Pipeline",
         );
 
+        let wide_bloom = wide_bloom::WideBloom::new(&device, &config, &bloom_a_view);
+
         Self {
             window,
             surface,
@@ -862,8 +879,8 @@ impl State {
 
             composite_hdr_bind_group,
             composite_bind_group,
-            
-            compute_pipeline, 
+            wide_bloom,
+            compute_pipeline,
             compute_bind_group,
 
             start_time: Instant::now(),
@@ -977,6 +994,9 @@ impl State {
 
         self.composite_hdr_bind_group = composite_hdr;
         self.composite_bind_group = composite_bloom;
+
+        self.wide_bloom
+            .resize(&self.device, &self.config, &self.bloom_a_view);
     }
 
     // --------------------------------------------------------
@@ -986,7 +1006,7 @@ impl State {
     fn render(&mut self) {
         let elapsed = self.start_time.elapsed().as_secs_f32();
 
-               let dt = self.last_frame.elapsed().as_secs_f32().min(0.05);
+        let dt = self.last_frame.elapsed().as_secs_f32().min(0.05);
         self.last_frame = Instant::now();
 
         let view_proj = camera_view_projection(self.config.width, self.config.height);
@@ -1008,7 +1028,11 @@ impl State {
         }
 
         // Gather quickly, let go slowly.
-        let (goal, rate) = if self.mouse_down { (1.0, 1.5) } else { (0.0, 0.8) };
+        let (goal, rate) = if self.mouse_down {
+            (1.0, 1.5)
+        } else {
+            (0.0, 0.8)
+        };
         self.pull += (goal - self.pull) * (1.0 - (-rate * dt).exp());
 
         let uniforms = Uniforms {
@@ -1244,6 +1268,8 @@ impl State {
 
             pass.draw(0..3, 0..1);
         }
+
+        self.wide_bloom.encode(&mut encoder);
 
         // ----------------------------------------------------
         // PASS 5: COMBINE HDR + BLOOM -> WINDOW

@@ -172,7 +172,7 @@ fn fs_composite(
     let hdr = textureLoad(source_texture, hdr_pixel, 0).rgb;
     
     // Bloom intensity. We'll tune this after testing.
-    let combined = hdr + bloom * 0.85;
+    let combined = hdr + bloom * 0.35;
 
     // ACES-inspired tone mapping.
     let a = 2.51;
