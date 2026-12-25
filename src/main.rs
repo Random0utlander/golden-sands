@@ -12,14 +12,11 @@ use winit::{
     window::{Window, WindowId},
 };
 
+mod settings;
 mod wide_bloom;
 
-const PARTICLE_COUNT: u32 = 600_000;
-const TARGET_FPS: f64 = 120.0;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-const WALLPAPER_MODE: bool = true; // false = normal window
-const INTERACTIVE: bool = false; // true = mouse attraction
 
 // Cursor position in our window, and whether the desktop is being clicked.
 fn desktop_mouse(window: &Window) -> Option<(f32, f32, bool)> {
@@ -67,6 +64,8 @@ struct Uniforms {
     height: f32,
     padding: f32,
     attractor: [f32; 4], // xyz = vortex centre, w = strength
+    attractor_b: [f32; 4],
+    tint: [f32; 4],
 }
 
 struct State {
@@ -130,6 +129,7 @@ struct State {
     mouse_down: bool,
     center: Vec3,
     pull: f32,
+    pull_b: f32,
     last_frame: Instant,
 }
 
@@ -356,7 +356,11 @@ impl State {
 
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: if settings::get().low_power {
+                    wgpu::PowerPreference::LowPower
+                } else {
+                    wgpu::PowerPreference::HighPerformance
+                },
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
                 ..Default::default()
@@ -432,6 +436,8 @@ impl State {
             height: config.height as f32,
             padding: 0.0,
             attractor: [0.0; 4],
+            attractor_b: [0.0; 4], 
+            tint: [1.0; 4],
         };
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -447,7 +453,7 @@ impl State {
         // Starts zeroed, so the shader spawns every grain on frame one.
         let particle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Particle State"),
-            size: PARTICLE_COUNT as u64 * 32,
+            size: settings::get().particles as u64 * 32,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -812,6 +818,7 @@ impl State {
             mouse_down: false,
             center: Vec3::new(0.0, 0.0, -7.0),
             pull: 0.0,
+            pull_b: 0.0,
             last_frame: Instant::now(),
         }
     }
@@ -929,14 +936,14 @@ impl State {
         let base = camera_view_projection(self.config.width, self.config.height);
         let view_proj = (Mat4::from_cols_array_2d(&base) * sway).to_cols_array_2d();
 
-        if WALLPAPER_MODE && INTERACTIVE {
+        if settings::get().wallpaper && settings::get().interactive {
             if let Some((x, y, down)) = desktop_mouse(&self.window) {
                 self.cursor = (x, y);
                 self.mouse_down = down;
             }
         }
 
-        if INTERACTIVE && self.mouse_down {
+        if settings::get().interactive && self.mouse_down {
             // Cast a ray through the cursor onto the plane z = -7.
             let inverse = Mat4::from_cols_array_2d(&view_proj).inverse();
             let x = 2.0 * self.cursor.0 / self.config.width as f32 - 1.0;
@@ -953,20 +960,29 @@ impl State {
         }
 
         // Gather quickly, let go slowly.
-        let (goal, rate) = if INTERACTIVE {
-            if self.mouse_down { (1.0, 1.5) } else { (0.0, 0.8) }
-        } else {
-            // Alternate sides each cycle and wander a little.
-            let cycle = elapsed % 40.0;
-            let side = if (elapsed / 40.0) as u32 % 2 == 0 { -5.0 } else { 5.0 };
-            self.center = Vec3::new(
-                side + (elapsed * 0.13).sin() * 2.0,
-                (elapsed * 0.17).sin() * 1.5,
-                -7.0,
-            );
-            if cycle > 14.0 && cycle < 28.0 { (0.65, 0.5) } else { (0.0, 0.35) }
+        let s = settings::get();
+        let index = (elapsed / s.scene_seconds) as usize % s.scenes.len();
+        let wander = Vec3::new((elapsed * 0.13).sin() * 2.0, (elapsed * 0.17).sin() * 1.5, 0.0);
+        let middle = Vec3::new(0.0, 0.0, -7.0);
+        let side = Vec3::new(7.0, 0.0, 0.0);
+
+        let (mut goal_a, mut goal_b, target) = match s.scenes[index].as_str() {
+            "vortex" => (s.pull, 0.0, middle + wander),
+            "twin" => (s.pull * 0.8, s.pull * 0.8, middle - side + wander),
+            _ => (0.0, 0.0, self.center), // drift
         };
-        self.pull += (goal - self.pull) * (1.0 - (-rate * dt).exp());
+        let center_b = middle + side - wander;
+
+        let mut rate = 0.4;
+        if s.interactive && self.mouse_down {
+            (goal_a, goal_b, rate) = (1.0, 0.0, 1.5);
+        } else {
+            self.center = self.center.lerp(target, 1.0 - (-0.5 * dt).exp());
+        }
+
+        let ease = 1.0 - (-rate * dt).exp();
+        self.pull += (goal_a - self.pull) * ease;
+        self.pull_b += (goal_b - self.pull_b) * ease;
 
         let uniforms = Uniforms {
             view_proj,
@@ -975,6 +991,8 @@ impl State {
             height: self.config.height as f32,
             padding: dt,
             attractor: [self.center.x, self.center.y, self.center.z, self.pull],
+            attractor_b: [center_b.x, center_b.y, center_b.z, self.pull_b],
+            tint: [s.colour[0], s.colour[1], s.colour[2], s.brightness],
         };
 
         self.queue
@@ -1021,7 +1039,7 @@ impl State {
             });
             pass.set_pipeline(&self.compute_pipeline);
             pass.set_bind_group(0, &self.compute_bind_group, &[]);
-            pass.dispatch_workgroups(PARTICLE_COUNT.div_ceil(256), 1, 1);
+            pass.dispatch_workgroups(settings::get().particles.div_ceil(256), 1, 1);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1075,7 +1093,7 @@ impl State {
 
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..6, 0..PARTICLE_COUNT);
+            pass.draw(0..6, 0..settings::get().particles);
         }
 
         // ----------------------------------------------------
@@ -1236,8 +1254,8 @@ impl ApplicationHandler for App {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_title("Golden Sands - HDR + Bloom")
-                        .with_decorations(!WALLPAPER_MODE)
+                        .with_title("Golden Sands")
+                        .with_decorations(!settings::get().wallpaper)
                         .with_inner_size(
                             event_loop
                                 .primary_monitor()
@@ -1296,7 +1314,7 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let interval = Duration::from_secs_f64(1.0 / TARGET_FPS);
+        let interval = Duration::from_secs_f64(1.0 / settings::get().fps);
         let now = Instant::now();
         let mut next = self.next_frame.unwrap_or(now);
 

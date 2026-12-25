@@ -6,6 +6,8 @@ struct Uniforms {
     height: f32,
     padding: f32,
     attractor: vec4<f32>,
+    attractor_b: vec4<f32>,
+    tint: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -328,7 +330,8 @@ fn vs_main(
 
     let GLINT = 5.0;   // flash strength
     out.color += vec3<f32>(1.0, 0.82, 0.48) * glint * GLINT * coverage;
-    
+    out.color *= u.tint.rgb * u.tint.a;
+
     out.alpha = mix(
         0.9,
         0.35,

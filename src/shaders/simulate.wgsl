@@ -2,6 +2,8 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     time: f32, width: f32, height: f32, dt: f32,
     attractor: vec4<f32>,
+    attractor_b: vec4<f32>,
+    tint: vec4<f32>,
 };
 struct Particle {
     pos: vec4<f32>,   // xyz, remaining life
@@ -40,6 +42,15 @@ fn respawn(i: u32) -> Particle {
         vec4<f32>(0.0)
     );
 }
+fn gravity(p: vec3<f32>, a: vec4<f32>, spin: f32) -> vec3<f32> {
+    let d = a.xyz - p;
+    let dist = max(length(d), 0.001);
+    let dir = d / dist;
+    let axis = normalize(vec3<f32>(0.0, 0.5, 1.0));
+    let inward = dir * ATTRACT / (1.0 + dist * 0.25) * smoothstep(0.0, 2.0, dist);
+    let around = cross(axis, dir) * SWIRL * spin / (1.0 + dist * 0.4);
+    return (inward + around) * a.w;
+}
 
 @compute @workgroup_size(256)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -52,7 +63,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let dt = u.dt;
-    let s = u.attractor.w;
+    let s = max(u.attractor.w, u.attractor_b.w);
     var p = g.pos.xyz;
     var v = g.vel.xyz;
 
@@ -65,13 +76,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     v += (flow - v) * (1.0 - exp(-drag * dt));
 
     // Cursor gravity.
-    let d = u.attractor.xyz - p;
-    let dist = max(length(d), 0.001);
-    let dir = d / dist;
-    let axis = normalize(vec3<f32>(0.0, 0.5, 1.0));
-    var force = dir * ATTRACT / (1.0 + dist * 0.25) * smoothstep(0.0, 2.0, dist);
-    force += cross(axis, dir) * SWIRL / (1.0 + dist * 0.4);
-    v += force * s * dt;
+    v += (gravity(p, u.attractor, 1.0) + gravity(p, u.attractor_b, -1.0)) * dt;
     v *= exp(-0.9 * s * dt);
 
     p += v * dt;
