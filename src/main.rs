@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -15,6 +15,7 @@ use winit::{
 mod wide_bloom;
 
 const PARTICLE_COUNT: u32 = 600_000;
+const TARGET_FPS: f64 = 120.0;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
@@ -47,15 +48,6 @@ struct State {
     // Particle depth map (color-encoded camera depth).
     _depth_map_texture: wgpu::Texture,
     depth_map_view: wgpu::TextureView,
-
-    // Depth of field render target.
-    dof_texture: wgpu::Texture,
-    dof_view: wgpu::TextureView,
-
-    // Depth of field pipeline.
-    dof_pipeline: wgpu::RenderPipeline,
-    dof_bind_group_layout: wgpu::BindGroupLayout,
-    dof_bind_group: wgpu::BindGroup,
 
     // HDR render target.
     hdr_texture: wgpu::Texture,
@@ -180,30 +172,6 @@ fn create_hdr_texture(
     (texture, view)
 }
 
-fn create_dof_texture(
-    device: &wgpu::Device,
-    config: &wgpu::SurfaceConfiguration,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Golden Sands Depth of Field Texture"),
-        size: wgpu::Extent3d {
-            width: config.width,
-            height: config.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-    (texture, view)
-}
 
 fn create_bloom_texture(
     device: &wgpu::Device,
@@ -269,55 +237,8 @@ fn create_texture_bind_group(
         }],
     })
 }
-fn create_dof_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("DoF Texture Layout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    })
-}
 
-fn create_dof_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    hdr_view: &wgpu::TextureView,
-    depth_view: &wgpu::TextureView,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("DoF Input Textures"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(hdr_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(depth_view),
-            },
-        ],
-    })
-}
+
 // ------------------------------------------------------------
 // FULLSCREEN PIPELINE HELPER
 // ------------------------------------------------------------
@@ -453,8 +374,6 @@ impl State {
         let (hdr_texture, hdr_view) = create_hdr_texture(&device, &config);
 
         let (depth_map_texture, depth_map_view) = create_depth_map_texture(&device, &config);
-
-        let (dof_texture, dof_view) = create_dof_texture(&device, &config);
 
         let (bloom_a_texture, bloom_a_view) =
             create_bloom_texture(&device, &config, "Bloom Texture A");
@@ -680,34 +599,6 @@ impl State {
             cache: None,
         });
 
-        // ----------------------------------------------------
-        // DEPTH OF FIELD SHADER
-        // ----------------------------------------------------
-
-        let dof_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Golden Sands DoF Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dof.wgsl").into()),
-        });
-
-        let dof_bind_group_layout = create_dof_bind_group_layout(&device);
-
-        let dof_bind_group =
-            create_dof_bind_group(&device, &dof_bind_group_layout, &hdr_view, &depth_map_view);
-
-        let dof_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("DoF Pipeline Layout"),
-            bind_group_layouts: &[Some(&dof_bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let dof_pipeline = create_fullscreen_pipeline(
-            &device,
-            &dof_shader,
-            &dof_pipeline_layout,
-            HDR_FORMAT,
-            "fs_dof",
-            "Golden Sands Depth of Field Pipeline",
-        );
 
         // ----------------------------------------------------
         // BLOOM SHADER
@@ -733,7 +624,7 @@ impl State {
         let bloom_extract_bind_group = create_texture_bind_group(
             &device,
             &composite_bind_group_layout,
-            &dof_view,
+            &hdr_view,
             "Bloom HDR Source",
         );
 
@@ -754,7 +645,7 @@ impl State {
         let composite_hdr_bind_group = create_texture_bind_group(
             &device,
             &composite_bind_group_layout,
-            &dof_view,
+            &hdr_view,
             "Composite HDR Source",
         );
 
@@ -843,10 +734,6 @@ impl State {
             bind_group,
             uniform_buffer,
 
-            dof_pipeline,
-            dof_bind_group_layout,
-            dof_bind_group,
-
             depth_texture,
             depth_view,
 
@@ -855,9 +742,6 @@ impl State {
 
             _depth_map_texture: depth_map_texture,
             depth_map_view,
-
-            dof_texture,
-            dof_view,
 
             bloom_a_texture,
             bloom_a_view,
@@ -924,11 +808,6 @@ impl State {
         self.hdr_texture = hdr_texture;
         self.hdr_view = hdr_view;
 
-        // Recreate dof target.
-        let (dof_texture, dof_view) = create_dof_texture(&self.device, &self.config);
-
-        self.dof_texture = dof_texture;
-        self.dof_view = dof_view;
 
         // Recreate bloom targets.
         let (bloom_a_texture, bloom_a_view) =
@@ -943,20 +822,11 @@ impl State {
         self.bloom_b_texture = bloom_b_texture;
         self.bloom_b_view = bloom_b_view;
 
-        // Rebuild bind groups for the new texture views.
-        let dof_bind_group = create_dof_bind_group(
-            &self.device,
-            &self.dof_bind_group_layout,
-            &self.hdr_view,
-            &self.depth_map_view,
-        );
-
-        self.dof_bind_group = dof_bind_group;
 
         let bloom_extract = create_texture_bind_group(
             &self.device,
             &self.composite_bind_group_layout,
-            &self.dof_view,
+            &self.hdr_view,
             "Bloom HDR Source",
         );
 
@@ -977,7 +847,7 @@ impl State {
         let composite_hdr = create_texture_bind_group(
             &self.device,
             &self.composite_bind_group_layout,
-            &self.dof_view,
+            &self.hdr_view,
             "Composite HDR Source",
         );
 
@@ -1154,37 +1024,6 @@ impl State {
         }
 
         // ----------------------------------------------------
-        // PASS 2: DEPTH OF FIELD -> DOF TEXTURE
-        // ----------------------------------------------------
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Depth of Field Pass"),
-
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.dof_view,
-                    depth_slice: None,
-                    resolve_target: None,
-
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            pass.set_pipeline(&self.dof_pipeline);
-            pass.set_bind_group(0, &self.dof_bind_group, &[]);
-
-            pass.draw(0..3, 0..1);
-        }
-
-        // ----------------------------------------------------
         // PASS 2: BRIGHTNESS EXTRACTION -> BLOOM A
         // ----------------------------------------------------
 
@@ -1329,6 +1168,7 @@ impl State {
 #[derive(Default)]
 struct App {
     state: Option<State>,
+    next_frame: Option<Instant>,
 }
 
 impl ApplicationHandler for App {
@@ -1384,13 +1224,30 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = &self.state {
-            state.window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = &self.state else {
+            return;
+        };
+
+        // Draw nothing while minimised.
+        if state.window.is_minimized() == Some(true) {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
         }
+
+        let interval = Duration::from_secs_f64(1.0 / TARGET_FPS);
+        let now = Instant::now();
+        let mut next = self.next_frame.unwrap_or(now);
+
+        if now >= next {
+            state.window.request_redraw();
+            next = (next + interval).max(now);
+            self.next_frame = Some(next);
+        }
+
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
 }
-
 // ------------------------------------------------------------
 // MAIN
 // ------------------------------------------------------------
