@@ -5,10 +5,16 @@ struct Uniforms {
     width: f32,
     height: f32,
     padding: f32,
+    attractor: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> u: Uniforms;
+
+struct Particle { pos: vec4<f32>, vel: vec4<f32> };
+
+@group(0) @binding(1)
+var<storage, read> particles: array<Particle>;
 
 
 // Deterministic pseudo-random number.
@@ -102,91 +108,20 @@ fn vs_main(
         vec2<f32>( 1.0,  1.0),
         vec2<f32>(-1.0,  1.0)
     );
+    let g = particles[instance_index];
     let id = f32(instance_index);
-let i = instance_index + 1u;
-let seed = instance_index * 8u;
-let h1 = radical_inverse(i, 2u);
-let h2 = radical_inverse(i, 3u);
-let h3 = radical_inverse(i, 7u);
 
-// SHAPE SETTINGS
-let ARMS = 3u;
-let HOLE = 2.0;     // radius of the dark centre
-let SIZE = 17.0;    // outer radius
-let TWIST = 2.6;    // how tightly the arms wind
-let SPREAD = 1.3;   // arm width, in radians
-let TILT = 0.43;    // higher = seen more from above
+    var population = 1u;
+    if (instance_index % 8u == 0u) { population = 0u; }
+    var depth_layer = 1u;
+    var grain_scale = 0.6;
 
-var population = 1u;
-var depth_layer = 1u;
-var end_fade = 1.0;
-var grain_scale = 0.6;
-var light = 0.5;
-var world_position: vec3<f32>;
+    let world_position = g.pos.xyz;
+    let end_fade = smoothstep(0.0, 1.0, g.vel.w) * clamp(g.pos.w, 0.0, 1.0);
 
-if (rnd(seed + 6u) < 0.125) {
-    // Loose dust around the scene.
-    population = 0u;
-    depth_layer = 2u;
-    grain_scale = 1.0;
-    light = 1.0;
-    world_position = vec3<f32>(
-        (h1 - 0.5) * 40.0, (h2 - 0.5) * 20.0, -18.0 + h3 * 24.0
-    );
-} else {
-    // Grains flow inwards, looping.
-        // ONE VALUE PER ARM
-    var arm_angle = array<f32, 3>(0.0, 1.6, 3.9);    // direction
-    var arm_start = array<f32, 3>(HOLE, 3.5, 5.0);   // inner end
-    var arm_end   = array<f32, 3>(17.0, 12.0, 20.0); // outer end
-    var arm_twist = array<f32, 3>(2.6, 3.5, 1.8);    // winding
-    var arm_light = array<f32, 3>(0.7, 0.5, 0.45);   // brightness
-    let TURBULENCE = 0.7;                            // 0 = smooth
-
-    let arm = min(u32(rnd(seed) * f32(ARMS)), ARMS - 1u);
-    let t = fract(h1 - u.time * 0.025);
-    let r = mix(arm_start[arm], arm_end[arm], pow(t, 1.4));
-
-    let lane = min(u32(rnd(seed + 1u) * 24.0), 23u);
-    let lane_offset = (rnd(lane + arm * 31u + 9000u) - 0.5) * SPREAD;
-    let gauss = sqrt(-2.0 * log(max(rnd(seed + 2u), 0.0001)))
-        * cos(rnd(seed + 3u) * 6.283);
-    var jitter = gauss * 0.05;
-    if (rnd(seed + 4u) > 0.85) {
-        jitter = gauss * 0.6;
-    }
-
-    let angle = arm_angle[arm]
-        + arm_twist[arm] * log(r / HOLE)
-        + u.time * 0.12
-        + lane_offset + jitter;
-
-    var height = (rnd(seed + 5u) - 0.5) * (0.2 + r * 0.06)
-        - 2.0 * exp(-(r - HOLE) * 0.6);
-    var x = cos(angle) * r;
-    var z = sin(angle) * r;
-
-    // Turbulence: calm near the hole, rougher further out.
-    let tt = u.time * 0.25;
-    let strength = TURBULENCE * smoothstep(HOLE, HOLE + 5.0, r);
-    let wx = sin(z * 0.55 + tt) + 0.5 * sin(z * 1.3 - x * 0.7 - tt * 1.7);
-    let wz = cos(x * 0.5 - tt) + 0.5 * sin(x * 1.2 + z * 0.8 + tt * 1.4);
-    x += wx * strength;
-    z += wz * strength;
-    height += sin(x * 0.9 + z * 0.7 + tt * 2.0) * strength * 0.4;
-
-    world_position = vec3<f32>(
-        x,
-        height * cos(TILT) - z * sin(TILT),
-        -7.0 + z * cos(TILT) + height * sin(TILT)
-    );
-
-    // Twinkling grains.
-    let twinkle = pow(max(sin(u.time * 1.5 + rnd(seed + 7u) * 6.283), 0.0), 20.0);
-    light = arm_light[arm] * (1.0 + 3.0 * twinkle);
-
-    end_fade = smoothstep(0.0, 0.15, t) * (1.0 - smoothstep(0.75, 1.0, t));
-}
+    // Fast grains glow more, and a few glint.
+    let twinkle = pow(max(sin(u.time * 1.5 + hash(id + 5.0) * 6.283), 0.0), 20.0);
+    var light = (0.35 + min(length(g.vel.xyz) * 0.07, 0.6)) * (1.0 + 3.0 * twinkle);
     
     // ------------------------------------------------
     // 3. PERSPECTIVE PROJECTION

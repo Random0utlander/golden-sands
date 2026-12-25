@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::WindowEvent,
+    event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
@@ -23,6 +23,7 @@ struct Uniforms {
     width: f32,
     height: f32,
     padding: f32,
+    attractor: [f32; 4], // xyz = vortex centre, w = strength
 }
 
 struct State {
@@ -40,11 +41,11 @@ struct State {
     // Depth buffer.
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
-    
+
     // Particle depth map (color-encoded camera depth).
     _depth_map_texture: wgpu::Texture,
     depth_map_view: wgpu::TextureView,
-    
+
     // Depth of field render target.
     dof_texture: wgpu::Texture,
     dof_view: wgpu::TextureView,
@@ -81,11 +82,19 @@ struct State {
     bloom_blur_a_bind_group: wgpu::BindGroup,
     bloom_blur_b_bind_group: wgpu::BindGroup,
 
+    compute_pipeline: wgpu::ComputePipeline,
+    compute_bind_group: wgpu::BindGroup,
+
     // Final composite bind groups.
     composite_hdr_bind_group: wgpu::BindGroup,
     composite_bind_group: wgpu::BindGroup,
 
     start_time: Instant,
+    cursor: (f32, f32),
+    mouse_down: bool,
+    center: Vec3,
+    pull: f32,
+    last_frame: Instant,
 }
 
 // ------------------------------------------------------------
@@ -132,8 +141,7 @@ fn create_depth_map_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
@@ -183,8 +191,7 @@ fn create_dof_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
@@ -258,9 +265,7 @@ fn create_texture_bind_group(
         }],
     })
 }
-fn create_dof_bind_group_layout(
-    device: &wgpu::Device,
-) -> wgpu::BindGroupLayout {
+fn create_dof_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("DoF Texture Layout"),
         entries: &[
@@ -268,9 +273,7 @@ fn create_dof_bind_group_layout(
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float {
-                        filterable: false,
-                    },
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
@@ -280,9 +283,7 @@ fn create_dof_bind_group_layout(
                 binding: 1,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float {
-                        filterable: false,
-                    },
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
@@ -467,6 +468,7 @@ impl State {
             width: config.width as f32,
             height: config.height as f32,
             padding: 0.0,
+            attractor: [0.0; 4],
         };
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -479,6 +481,71 @@ impl State {
         // PARTICLE BIND GROUP
         // ----------------------------------------------------
 
+        // Starts zeroed, so the shader spawns every grain on frame one.
+        let particle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Particle State"),
+            size: PARTICLE_COUNT as u64 * 32,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let storage_entry = |visibility, read_only| wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Compute Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage_entry(wgpu::ShaderStages::COMPUTE, false),
+            ],
+        });
+
+        let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Compute Bind Group"),
+            layout: &compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: particle_buffer.as_entire_binding() },
+            ],
+        });
+
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Simulation Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/simulate.wgsl").into()),
+        });
+
+        let compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Compute Pipeline Layout"),
+            bind_group_layouts: &[Some(&compute_layout)],
+            immediate_size: 0,
+        });
+
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Simulation Pipeline"),
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Particle Bind Group Layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -490,7 +557,9 @@ impl State {
                     min_binding_size: None,
                 },
                 count: None,
-            }],
+            },
+            storage_entry(wgpu::ShaderStages::VERTEX, true),
+            ],
         });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -499,7 +568,10 @@ impl State {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: uniform_buffer.as_entire_binding(),
-            }],
+            },
+                wgpu::BindGroupEntry { binding: 1, resource: particle_buffer.as_entire_binding() 
+            },
+            ],
         });
 
         // ----------------------------------------------------
@@ -533,47 +605,46 @@ impl State {
                 module: &particle_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-               targets: &[
-                // Target 0: HDR particle color.
-                Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
+                targets: &[
+                    // Target 0: HDR particle color.
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
 
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+
+                        write_mask: wgpu::ColorWrites::ALL,
                     }),
+                    // Target 1: Nearest particle depth.
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
 
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Min,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Min,
+                            },
+                        }),
 
-                // Target 1: Nearest particle depth.
-                Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Min,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Min,
-                        },
+                        write_mask: wgpu::ColorWrites::ALL,
                     }),
-
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-            ],
+                ],
             }),
 
             primitive: wgpu::PrimitiveState {
@@ -598,35 +669,21 @@ impl State {
         // DEPTH OF FIELD SHADER
         // ----------------------------------------------------
 
-        let dof_shader = device.create_shader_module(
-            wgpu::ShaderModuleDescriptor {
-                label: Some("Golden Sands DoF Shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    include_str!("shaders/dof.wgsl").into()
-                ),
-            },
-        );
+        let dof_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Golden Sands DoF Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dof.wgsl").into()),
+        });
 
-        let dof_bind_group_layout =
-            create_dof_bind_group_layout(&device);
+        let dof_bind_group_layout = create_dof_bind_group_layout(&device);
 
-        let dof_bind_group = create_dof_bind_group(
-            &device,
-            &dof_bind_group_layout,
-            &hdr_view,
-            &depth_map_view,
-        );
+        let dof_bind_group =
+            create_dof_bind_group(&device, &dof_bind_group_layout, &hdr_view, &depth_map_view);
 
-        let dof_pipeline_layout =
-            device.create_pipeline_layout(
-                &wgpu::PipelineLayoutDescriptor {
-                    label: Some("DoF Pipeline Layout"),
-                    bind_group_layouts: &[
-                        Some(&dof_bind_group_layout)
-                    ],
-                    immediate_size: 0,
-                }
-            );
+        let dof_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("DoF Pipeline Layout"),
+            bind_group_layouts: &[Some(&dof_bind_group_layout)],
+            immediate_size: 0,
+        });
 
         let dof_pipeline = create_fullscreen_pipeline(
             &device,
@@ -805,8 +862,16 @@ impl State {
 
             composite_hdr_bind_group,
             composite_bind_group,
+            
+            compute_pipeline, 
+            compute_bind_group,
 
             start_time: Instant::now(),
+            cursor: (0.0, 0.0),
+            mouse_down: false,
+            center: Vec3::new(0.0, 0.0, -7.0),
+            pull: 0.0,
+            last_frame: Instant::now(),
         }
     }
 
@@ -830,17 +895,18 @@ impl State {
         self.depth_texture = depth_texture;
         self.depth_view = depth_view;
 
-        let (depth_map_texture, depth_map_view) = create_depth_map_texture(&self.device, &self.config);
+        let (depth_map_texture, depth_map_view) =
+            create_depth_map_texture(&self.device, &self.config);
 
         self._depth_map_texture = depth_map_texture;
         self.depth_map_view = depth_map_view;
-        
+
         // Recreate HDR target.
         let (hdr_texture, hdr_view) = create_hdr_texture(&self.device, &self.config);
-        
+
         self.hdr_texture = hdr_texture;
         self.hdr_view = hdr_view;
-        
+
         // Recreate dof target.
         let (dof_texture, dof_view) = create_dof_texture(&self.device, &self.config);
 
@@ -920,12 +986,38 @@ impl State {
     fn render(&mut self) {
         let elapsed = self.start_time.elapsed().as_secs_f32();
 
+               let dt = self.last_frame.elapsed().as_secs_f32().min(0.05);
+        self.last_frame = Instant::now();
+
+        let view_proj = camera_view_projection(self.config.width, self.config.height);
+
+        if self.mouse_down {
+            // Cast a ray through the cursor onto the plane z = -7.
+            let inverse = Mat4::from_cols_array_2d(&view_proj).inverse();
+            let x = 2.0 * self.cursor.0 / self.config.width as f32 - 1.0;
+            let y = 1.0 - 2.0 * self.cursor.1 / self.config.height as f32;
+            let near = inverse.project_point3(Vec3::new(x, y, 0.0));
+            let ray = inverse.project_point3(Vec3::new(x, y, 1.0)) - near;
+            let target = near + ray * ((-7.0 - near.z) / ray.z);
+
+            if self.pull < 0.05 {
+                self.center = target;
+            } else {
+                self.center = self.center.lerp(target, 1.0 - (-6.0 * dt).exp());
+            }
+        }
+
+        // Gather quickly, let go slowly.
+        let (goal, rate) = if self.mouse_down { (1.0, 1.5) } else { (0.0, 0.8) };
+        self.pull += (goal - self.pull) * (1.0 - (-rate * dt).exp());
+
         let uniforms = Uniforms {
-            view_proj: camera_view_projection(self.config.width, self.config.height),
+            view_proj,
             time: elapsed,
             width: self.config.width as f32,
             height: self.config.height as f32,
-            padding: 0.0,
+            padding: dt,
+            attractor: [self.center.x, self.center.y, self.center.z, self.pull],
         };
 
         self.queue
@@ -965,41 +1057,48 @@ impl State {
         // ----------------------------------------------------
         // PASS 1: PARTICLES -> HDR
         // ----------------------------------------------------
-
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Simulation Pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.compute_pipeline);
+            pass.set_bind_group(0, &self.compute_bind_group, &[]);
+            pass.dispatch_workgroups(PARTICLE_COUNT.div_ceil(256), 1, 1);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HDR Particle Render Pass"),
 
-               color_attachments: &[
-            // Attachment 0: HDR particle color.
-            Some(wgpu::RenderPassColorAttachment {
-                view: &self.hdr_view,
-                depth_slice: None,
-                resolve_target: None,
+                color_attachments: &[
+                    // Attachment 0: HDR particle color.
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
 
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            }),
-
-            // Attachment 1: Particle camera depth.
-            Some(wgpu::RenderPassColorAttachment {
-                view: &self.depth_map_view,
-                depth_slice: None,
-                resolve_target: None,
-
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 1000.0,
-                        g: 1000.0,
-                        b: 1000.0,
-                        a: 1000.0,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
                     }),
-                    store: wgpu::StoreOp::Store,
-                },
-            }),
-        ],
+                    // Attachment 1: Particle camera depth.
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.depth_map_view,
+                        depth_slice: None,
+                        resolve_target: None,
+
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 1000.0,
+                                g: 1000.0,
+                                b: 1000.0,
+                                a: 1000.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
 
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
@@ -1027,31 +1126,25 @@ impl State {
         // ----------------------------------------------------
 
         {
-            let mut pass = encoder.begin_render_pass(
-                &wgpu::RenderPassDescriptor {
-                    label: Some("Depth of Field Pass"),
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Depth of Field Pass"),
 
-                    color_attachments: &[Some(
-                        wgpu::RenderPassColorAttachment {
-                            view: &self.dof_view,
-                            depth_slice: None,
-                            resolve_target: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.dof_view,
+                    depth_slice: None,
+                    resolve_target: None,
 
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(
-                                    wgpu::Color::BLACK
-                                ),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }
-                    )],
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
 
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                }
-            );
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
             pass.set_pipeline(&self.dof_pipeline);
             pass.set_bind_group(0, &self.dof_bind_group, &[]);
@@ -1239,6 +1332,18 @@ impl ApplicationHandler for App {
 
             WindowEvent::RedrawRequested => {
                 state.render();
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                state.cursor = (position.x as f32, position.y as f32);
+            }
+
+            WindowEvent::MouseInput {
+                state: pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                state.mouse_down = pressed == ElementState::Pressed;
             }
 
             _ => {}
