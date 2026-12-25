@@ -18,6 +18,46 @@ const PARTICLE_COUNT: u32 = 600_000;
 const TARGET_FPS: f64 = 120.0;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+const WALLPAPER_MODE: bool = true; // false = normal window
+const INTERACTIVE: bool = false; // true = mouse attraction
+
+// Cursor position in our window, and whether the desktop is being clicked.
+fn desktop_mouse(window: &Window) -> Option<(f32, f32, bool)> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::ScreenToClient,
+        UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+        UI::WindowsAndMessaging::{GetClassNameW, GetCursorPos, WindowFromPoint},
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+
+    unsafe {
+        let mut point = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut point) == 0 {
+            return None;
+        }
+
+        // Ignore clicks that land on other apps.
+        let under = WindowFromPoint(point);
+        let mut name = [0u16; 64];
+        let len = GetClassNameW(under, name.as_mut_ptr(), 64).max(0) as usize;
+        let class = String::from_utf16_lossy(&name[..len]);
+        let on_desktop = under == hwnd
+            || ["SysListView32", "SHELLDLL_DefView", "WorkerW", "Progman"]
+                .contains(&class.as_str());
+
+        ScreenToClient(hwnd, &mut point);
+        let down = GetAsyncKeyState(VK_LBUTTON as i32) < 0;
+
+        Some((point.x as f32, point.y as f32, down && on_desktop))
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
@@ -889,7 +929,14 @@ impl State {
         let base = camera_view_projection(self.config.width, self.config.height);
         let view_proj = (Mat4::from_cols_array_2d(&base) * sway).to_cols_array_2d();
 
-        if self.mouse_down {
+        if WALLPAPER_MODE && INTERACTIVE {
+            if let Some((x, y, down)) = desktop_mouse(&self.window) {
+                self.cursor = (x, y);
+                self.mouse_down = down;
+            }
+        }
+
+        if INTERACTIVE && self.mouse_down {
             // Cast a ray through the cursor onto the plane z = -7.
             let inverse = Mat4::from_cols_array_2d(&view_proj).inverse();
             let x = 2.0 * self.cursor.0 / self.config.width as f32 - 1.0;
@@ -906,10 +953,18 @@ impl State {
         }
 
         // Gather quickly, let go slowly.
-        let (goal, rate) = if self.mouse_down {
-            (1.0, 1.5)
+        let (goal, rate) = if INTERACTIVE {
+            if self.mouse_down { (1.0, 1.5) } else { (0.0, 0.8) }
         } else {
-            (0.0, 0.8)
+            // Alternate sides each cycle and wander a little.
+            let cycle = elapsed % 40.0;
+            let side = if (elapsed / 40.0) as u32 % 2 == 0 { -5.0 } else { 5.0 };
+            self.center = Vec3::new(
+                side + (elapsed * 0.13).sin() * 2.0,
+                (elapsed * 0.17).sin() * 1.5,
+                -7.0,
+            );
+            if cycle > 14.0 && cycle < 28.0 { (0.65, 0.5) } else { (0.0, 0.35) }
         };
         self.pull += (goal - self.pull) * (1.0 - (-rate * dt).exp());
 
@@ -1182,7 +1237,13 @@ impl ApplicationHandler for App {
                 .create_window(
                     Window::default_attributes()
                         .with_title("Golden Sands - HDR + Bloom")
-                        .with_inner_size(PhysicalSize::new(1280, 720)),
+                        .with_decorations(!WALLPAPER_MODE)
+                        .with_inner_size(
+                            event_loop
+                                .primary_monitor()
+                                .map(|m| m.size())
+                                .unwrap_or(PhysicalSize::new(1280, 720)),
+                        )
                 )
                 .expect("Failed to create window"),
         );
