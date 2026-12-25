@@ -4,6 +4,7 @@ struct Uniforms {
     attractor: vec4<f32>,
     attractor_b: vec4<f32>,
     tint: vec4<f32>,
+    audio: vec4<f32>,
 };
 struct Particle {
     pos: vec4<f32>,   // xyz, remaining life
@@ -78,6 +79,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Cursor gravity.
     v += (gravity(p, u.attractor, 1.0) + gravity(p, u.attractor_b, -1.0)) * dt;
     v *= exp(-0.9 * s * dt);
+
+    // The overall level speeds up the existing current.
+    v.x += u.audio.w * 1.2 * dt;
 
     p += v * dt;
 

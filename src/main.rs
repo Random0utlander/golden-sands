@@ -14,6 +14,7 @@ use winit::{
 
 mod settings;
 mod wide_bloom;
+mod audio;
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -66,6 +67,7 @@ struct Uniforms {
     attractor: [f32; 4], // xyz = vortex centre, w = strength
     attractor_b: [f32; 4],
     tint: [f32; 4],
+    audio: [f32; 4],
 }
 
 struct State {
@@ -123,6 +125,8 @@ struct State {
     // Final composite bind groups.
     composite_hdr_bind_group: wgpu::BindGroup,
     composite_bind_group: wgpu::BindGroup,
+
+    audio: Option<audio::Audio>,
 
     start_time: Instant,
     cursor: (f32, f32),
@@ -438,6 +442,7 @@ impl State {
             attractor: [0.0; 4],
             attractor_b: [0.0; 4], 
             tint: [1.0; 4],
+            audio: [0.0; 4],
         };
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -769,6 +774,8 @@ impl State {
 
         let wide_bloom = wide_bloom::WideBloom::new(&device, &config, &bloom_a_view);
 
+        let audio = if settings::get().audio { audio::Audio::new() } else { None };
+
         Self {
             window,
             surface,
@@ -812,6 +819,8 @@ impl State {
             wide_bloom,
             compute_pipeline,
             compute_bind_group,
+
+            audio,
 
             start_time: Instant::now(),
             cursor: (0.0, 0.0),
@@ -984,6 +993,11 @@ impl State {
         self.pull += (goal_a - self.pull) * ease;
         self.pull_b += (goal_b - self.pull_b) * ease;
 
+        let mut bands = self.audio.as_mut().map_or([0.0; 4], |a| a.bands(dt));
+        for band in &mut bands {
+            *band *= settings::get().audio_strength;
+        }
+
         let uniforms = Uniforms {
             view_proj,
             time: elapsed,
@@ -993,6 +1007,7 @@ impl State {
             attractor: [self.center.x, self.center.y, self.center.z, self.pull],
             attractor_b: [center_b.x, center_b.y, center_b.z, self.pull_b],
             tint: [s.colour[0], s.colour[1], s.colour[2], s.brightness],
+            audio: bands,
         };
 
         self.queue

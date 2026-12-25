@@ -14,6 +14,9 @@ pub struct Settings {
     pub brightness: f32,
     pub colour: [f32; 3],
     pub scenes: Vec<String>,
+    pub audio: bool,
+    pub audio_strength: f32,
+    pub audio_device: String,
 }
 
 impl Default for Settings {
@@ -29,6 +32,9 @@ impl Default for Settings {
             brightness: 1.4,
             colour: [1.0; 3],
             scenes: ["drift", "vortex", "drift", "twin"].map(String::from).to_vec(),
+            audio: true,
+            audio_strength: 1.0,
+            audio_device: String::new(),
         }
     }
 }

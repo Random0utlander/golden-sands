@@ -8,6 +8,7 @@ struct Uniforms {
     attractor: vec4<f32>,
     attractor_b: vec4<f32>,
     tint: vec4<f32>,
+    audio: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -119,7 +120,10 @@ fn vs_main(
     var depth_layer = 1u;
     var grain_scale = 0.6;
 
-    let world_position = g.pos.xyz;
+    // A travelling wave that moves neighbouring grains together.
+    let phase = g.pos.x * 0.25 + g.pos.z * 0.15 - u.time * 2.0;
+    let swell = vec3<f32>(0.0, sin(phase) * 1.4, cos(phase) * 0.6) * u.audio.w;
+    let world_position = g.pos.xyz + swell;
     let end_fade = smoothstep(0.0, 1.0, g.vel.w) * clamp(g.pos.w, 0.0, 1.0);
 
     // Fast grains glow more, and a few glint.
@@ -331,6 +335,16 @@ fn vs_main(
     let GLINT = 5.0;   // flash strength
     out.color += vec3<f32>(1.0, 0.82, 0.48) * glint * GLINT * coverage;
     out.color *= u.tint.rgb * u.tint.a;
+    // Beat sparkles: more grains flash, and brighter, on bass hits.
+    let BEAT_GLINT = 3.0;                 // flash brightness
+    let beat = pow(u.audio.x, 7.0);        // ignores soft bass, keeps the hits
+    let wide_glint = pow(facing, 50.0);    // lower = more grains flash
+    out.color += vec3<f32>(1.0, 0.85, 0.5) * wide_glint * beat
+        * BEAT_GLINT * coverage * u.tint.a;
+   // Darker between beats, much brighter on them.
+    let ripple = 0.5 + 0.5 * sin(phase);
+    out.color *= 0.9 + u.audio.x * (0.15+ 0.3* ripple);
+    out.color += vec3<f32>(1.0, 0.82, 0.48) * glint * u.audio.z * 3.0 * coverage * u.tint.a;
 
     out.alpha = mix(
         0.9,

@@ -8,3 +8,6 @@ pull = 0.65
 brightness = 1.4
 colour = [1.0, 1.0, 1.0]   # red, green, blue multipliers
 scenes = ["drift", "vortex", "drift", "twin"]
+audio = true
+audio_strength = 1.5
+audio_device = "Sonar - Media"   # part of the name; "" = Windows default
