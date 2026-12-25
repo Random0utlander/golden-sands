@@ -1009,7 +1009,15 @@ impl State {
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.05);
         self.last_frame = Instant::now();
 
-        let view_proj = camera_view_projection(self.config.width, self.config.height);
+        // Gently orbit around the middle of the sand.
+        let pivot = Vec3::new(0.0, 0.0, -7.0);
+        let sway = Mat4::from_translation(pivot)
+            * Mat4::from_rotation_y((elapsed * 0.07).sin() * 0.06)
+            * Mat4::from_rotation_x((elapsed * 0.05).sin() * 0.025)
+            * Mat4::from_translation(-pivot);
+
+        let base = camera_view_projection(self.config.width, self.config.height);
+        let view_proj = (Mat4::from_cols_array_2d(&base) * sway).to_cols_array_2d();
 
         if self.mouse_down {
             // Cast a ray through the cursor onto the plane z = -7.

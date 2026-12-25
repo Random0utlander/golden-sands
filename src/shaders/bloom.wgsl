@@ -188,5 +188,14 @@ fn fs_composite(
         vec3<f32>(1.0)
     );
 
-    return vec4<f32>(mapped, 1.0);
+    // Vignette: darken towards the corners.
+    let uv = in.position.xy / vec2<f32>(hdr_size);
+    let vignette = 1.0 - 0.4 * smoothstep(0.35, 0.75, distance(uv, vec2<f32>(0.5)));
+
+    // Dither: invisible noise that breaks up banding.
+    let noise = fract(52.9829189 * fract(dot(in.position.xy,
+        vec2<f32>(0.06711056, 0.00583715)))) - 0.5;
+    let graded = max(sqrt(mapped * vignette) + noise / 255.0, vec3<f32>(0.0));
+
+    return vec4<f32>(graded * graded, 1.0);
 }
