@@ -53,6 +53,7 @@ struct VertexOutput {
     @location(3) view_depth: f32,
     @location(4) radius_px: f32,
     @location(5) blur_mix: f32,
+    @location(6) stretch: f32,
 };
 
 const STREAM_COUNT: u32 = 3u;
@@ -182,11 +183,30 @@ fn vs_main(
     let radius = max(grain_radius + blur_radius, 1.25);
     let coverage = pow(grain_radius / radius, 2.0);
 
-    let corner = corners[vertex_index];
-    let pixel_offset = corner * radius * vec2<f32>(2.0 / u.width, 2.0 / u.height);
+    let SHUTTER = 0.020;   // seconds of motion; higher = longer streaks
 
-    clip_position.x += pixel_offset.x * clip_position.w;
-    clip_position.y += pixel_offset.y * clip_position.w;
+    // Where the grain was a moment ago, to get its motion in pixels.
+    let previous = u.view_proj * vec4<f32>(world_position - g.vel.xyz * SHUTTER, 1.0);
+    let screen = vec2<f32>(u.width, u.height) * 0.5;
+    let delta = (clip_position.xy / clip_position.w
+        - previous.xy / max(previous.w, 0.1)) * screen;
+
+    let len = length(delta);
+    var dir = vec2<f32>(1.0, 0.0);
+    if (len > 0.001) {
+        dir = delta / len;
+    }
+    let across = vec2<f32>(-dir.y, dir.x);
+    // The first 6 px of motion don't streak at all.
+    let half_len = min(max(len - 6.0, 0.0) * 0.5, 14.0) * pixel_scale;
+
+    let corner = corners[vertex_index];
+    let pixel_offset = dir * (corner.x * (radius + half_len) - half_len)
+        + across * (corner.y * radius);
+    let ndc_offset = pixel_offset / screen;
+
+    clip_position.x += ndc_offset.x * clip_position.w;
+    clip_position.y += ndc_offset.y * clip_position.w;
 
     var out: VertexOutput;
     out.position = clip_position;
@@ -194,6 +214,7 @@ fn vs_main(
     out.view_depth = depth;
     out.radius_px = radius;
     out.blur_mix = blur_radius / radius;
+    out.stretch = (radius + half_len) / radius;
 
     // ------------------------------------------------
     // 4. GOLDEN PARTICLE APPEARANCE
@@ -309,11 +330,13 @@ struct ParticleFragmentOutput {
 @fragment
 fn fs_main(in: VertexOutput) -> ParticleFragmentOutput {
 
-    let distance = length(in.local);
+    let along = max(abs(in.local.x) * in.stretch - (in.stretch - 1.0), 0.0);
+    let distance = length(vec2<f32>(along, in.local.y));
+    let fade = pow(1.0 / (1.0 + 1.27 * (in.stretch - 1.0)), 0.7);
     let feather = clamp(max(1.5 / in.radius_px, in.blur_mix * 0.7), 0.0, 1.0);
     let edge = 1.0 - smoothstep(1.0 - feather, 1.0, distance);
     let core = exp(-distance * distance * 12.0) * (1.0 - in.blur_mix);
-    let color = in.color * (0.75 + core);
+    let color = in.color * (0.75 + core) * fade;
     let alpha = edge * in.alpha;
 
     var out: ParticleFragmentOutput;
